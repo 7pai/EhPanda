@@ -2,7 +2,6 @@ name: Test
 on: [push, workflow_dispatch]
 env:
    SCHEME_NAME: 'EhPanda'
-   DEVELOPER_DIR: /Applications/Xcode_26.6.app
 jobs:
   Test:
     runs-on: macos-26
@@ -10,7 +9,44 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Select Xcode
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          apps = Path("/Applications")
+          candidates = []
+          for app in sorted(apps.glob("Xcode*.app")):
+              print(app)
+              match = re.fullmatch(r"Xcode_(26(?:\.\d+)*)(\D.*)?", app.stem)
+              if match and (app / "Contents/Developer").is_dir():
+                  version = tuple(map(int, match[1].split(".")))
+                  suffix = (match[2] or "").lower()
+                  release = 2 if not suffix else int("rc" in suffix or "release" in suffix)
+                  revision = tuple(map(int, re.findall(r"\d+", suffix)))
+                  candidates.append((version, release, revision, app))
+          selected = max(candidates)[-1] if candidates else apps / "Xcode.app"
+          developer = selected / "Contents/Developer"
+          if not developer.is_dir():
+              raise SystemExit(f"Xcode developer directory missing: {developer}")
+          print(f"Using {developer}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"DEVELOPER_DIR={developer}", file=env)
+          PY
+      - name: Check iOS platform
+        id: platform
+        run: |
+          set -euo pipefail
+          if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null ||
+             ! xcrun simctl list runtimes -j | jq -e 'any(.runtimes[];
+               .isAvailable and (.identifier | contains(".SimRuntime.iOS-")) and
+               (.version | split(".")[0] | tonumber) >= 26)' >/dev/null; then
+            echo 'download=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Install iOS 26 Platform
+        if: steps.platform.outputs.download == 'true'
         uses: nick-fields/retry@v4
         with:
           retry_on: error
@@ -63,8 +99,17 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
       - name: Run tests
-        run: xcodebuild clean test
-          -skipMacroValidation
-          -skipPackagePluginValidation
-          -scheme ${{ env.SCHEME_NAME }}
-          -destination 'platform=iOS Simulator,name=iPhone Air'
+        run: |
+          set -euo pipefail
+          device="$(xcrun simctl list devices available -j | jq -er '
+            [.devices | to_entries[] | select(.key | contains(".SimRuntime.iOS-"))
+             | (.key | split("iOS-")[1] | split("-") | map(tonumber)) as $os
+             | select($os[0] >= 26) | .value[]
+             | select(.deviceTypeIdentifier | startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
+             | {os: $os, udid}] | max_by(.os).udid // error("No available iPhone running iOS 26 or later")')"
+          echo "Using iPhone simulator $device"
+          xcodebuild clean test \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -scheme "$SCHEME_NAME" \
+            -destination "platform=iOS Simulator,id=$device"

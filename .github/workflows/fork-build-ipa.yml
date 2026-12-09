@@ -1,0 +1,201 @@
+name: Build unsigned iOS 26 IPA
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run simulator tests before archiving
+        type: boolean
+        default: true
+      build_number:
+        description: Override the archive build number
+        type: string
+        default: ''
+      publish_release:
+        description: Attach the IPA to a GitHub Release
+        type: boolean
+        default: false
+      release_tag:
+        description: Tag to use when publishing a release
+        type: string
+        default: ''
+  push:
+    tags: ['fork-v*']
+
+permissions:
+  contents: read
+
+env:
+  IPA_NAME: EhPanda-iOS26-unsigned.ipa
+
+jobs:
+  build:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      RUN_TESTS: ${{ github.event_name == 'push' || inputs.run_tests }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          apps = Path("/Applications")
+          candidates = []
+          for app in sorted(apps.glob("Xcode*.app")):
+              print(app)
+              match = re.fullmatch(r"Xcode_(26(?:\.\d+)*)(\D.*)?", app.stem)
+              if match and (app / "Contents/Developer").is_dir():
+                  version = tuple(map(int, match[1].split(".")))
+                  suffix = (match[2] or "").lower()
+                  release = 2 if not suffix else int("rc" in suffix or "release" in suffix)
+                  revision = tuple(map(int, re.findall(r"\d+", suffix)))
+                  candidates.append((version, release, revision, app))
+          selected = max(candidates)[-1] if candidates else apps / "Xcode.app"
+          developer = selected / "Contents/Developer"
+          if not developer.is_dir():
+              raise SystemExit(f"Xcode developer directory missing: {developer}")
+          print(f"Using {developer}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"DEVELOPER_DIR={developer}", file=env)
+          PY
+
+      - name: Show Xcode version and SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Check iOS platform
+        id: platform
+        run: |
+          set -euo pipefail
+          if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null; then
+            echo 'download=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$RUN_TESTS" == true ]]; then
+            if ! xcrun simctl list runtimes -j | jq -e 'any(.runtimes[];
+              .isAvailable and (.identifier | contains(".SimRuntime.iOS-")) and
+              (.version | split(".")[0] | tonumber) >= 26)' >/dev/null; then
+              echo 'download=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Download missing iOS platform
+        if: steps.platform.outputs.download == 'true'
+        uses: nick-fields/retry@v4
+        with:
+          retry_on: error
+          max_attempts: 3
+          timeout_minutes: 20
+          command: xcodebuild -downloadPlatform iOS
+
+      - name: Run simulator tests
+        if: env.RUN_TESTS == 'true'
+        run: |
+          set -euo pipefail
+          device="$(xcrun simctl list devices available -j | jq -er '
+            [.devices | to_entries[] | select(.key | contains(".SimRuntime.iOS-"))
+             | (.key | split("iOS-")[1] | split("-") | map(tonumber)) as $os
+             | select($os[0] >= 26) | .value[]
+             | select(.deviceTypeIdentifier | startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
+             | {os: $os, udid}] | max_by(.os).udid // error("No available iPhone running iOS 26 or later")')"
+          echo "Using iPhone simulator $device"
+          xcodebuild test -skipMacroValidation -skipPackagePluginValidation \
+            -scheme EhPanda -destination "platform=iOS Simulator,id=$device"
+
+      - name: Archive unsigned app
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          set --
+          if [[ -n "$BUILD_NUMBER" ]]; then
+            set -- "CURRENT_PROJECT_VERSION=$BUILD_NUMBER"
+          fi
+          xcodebuild archive -skipMacroValidation -skipPackagePluginValidation \
+            -scheme EhPanda -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/EhPanda.xcarchive" \
+            CODE_SIGN_IDENTITY= CODE_SIGN_ENTITLEMENTS= \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            GCC_OPTIMIZATION_LEVEL=s SWIFT_OPTIMIZATION_LEVEL=-O \
+            TELEMETRYDECK_APP_ID= TELEMETRYDECK_SALT= "$@"
+
+      - name: Package and verify IPA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/Payload"
+          app="$RUNNER_TEMP/Payload/EhPanda.app"
+          mv "$RUNNER_TEMP/EhPanda.xcarchive/Products/Applications/EhPanda.app" "$app"
+          sh ./actions-tool/thin-payload.sh "$app"
+
+          plist="$app/Info.plist"
+          read_key() { plutil -extract "$1" raw -expect string -o - "$plist"; }
+          bundle_id="$(read_key CFBundleIdentifier)"
+          min_os="$(read_key MinimumOSVersion)"
+          platform="$(read_key DTPlatformName)"
+          [[ "$bundle_id" == app.ehpanda ]] || { echo "::error::Unexpected bundle ID: $bundle_id"; exit 1; }
+          [[ "$min_os" == 26.* ]] || { echo "::error::Unexpected minimum iOS: $min_os"; exit 1; }
+          [[ "$platform" == iphoneos ]] || { echo "::error::Unexpected platform: $platform"; exit 1; }
+          for key in TelemetryDeckAppID TelemetryDeckSalt; do
+            value="$(read_key "$key")"
+            [[ -z "$value" ]] || { echo "::error::$key must be empty"; exit 1; }
+          done
+          executable="$(read_key CFBundleExecutable)"
+          lipo "$app/$executable" -verify_arch arm64
+          version="$(read_key CFBundleShortVersionString)"
+          build="$(read_key CFBundleVersion)"
+
+          cd "$RUNNER_TEMP"
+          zip -qry "$IPA_NAME" Payload
+          size="$(stat -f%z "$IPA_NAME")"
+          sha256="$(shasum -a 256 "$IPA_NAME" | awk '{print $1}')"
+          {
+            echo "### $IPA_NAME"
+            echo "- Version: $version ($build)"
+            echo "- Bundle ID: $bundle_id"
+            echo "- Minimum iOS: $min_os"
+            echo "- Platform: $platform (arm64 verified)"
+            echo "- TelemetryDeck App ID and salt: empty"
+            echo "- Size: $size bytes"
+            echo "- SHA-256: \`$sha256\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA_NAME }}
+          path: ${{ runner.temp }}/${{ env.IPA_NAME }}
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' || (inputs.publish_release && inputs.release_tag != '')
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: fork-ipa-release-${{ inputs.release_tag || github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.IPA_NAME }}
+      - name: Publish IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view -- "$RELEASE_TAG" >/dev/null; then
+            gh release upload --clobber -- "$RELEASE_TAG" "$IPA_NAME"
+          else
+            gh release create --target "$GITHUB_SHA" --title "$RELEASE_TAG" \
+              --notes "Unsigned iOS 26 IPA." -- "$RELEASE_TAG" "$IPA_NAME"
+          fi
