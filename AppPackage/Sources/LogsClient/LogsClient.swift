@@ -7,12 +7,8 @@ import OSLogExt
 private let logger = Logger(category: .init(describing: LogsClient.self))
 
 public struct LogsClient: Sendable {
-    /// Atomically fetches the entries emitted since the last drain, appends them to the run file at
-    /// `url` and advances the cursor — one step, under the process's single `RunLogDrain`, whose
-    /// contract this endpoint inherits verbatim. Returns exactly what was written.
-    ///
-    /// One endpoint rather than a fetch and an append, deliberately: a caller holding both could
-    /// interleave them, and the cursor cannot be owned by anyone but the write. See `RunLogDrain`.
+    /// Flushes the single process drain and returns all persisted entries awaiting publication
+    /// to the live view, including entries an intervening diagnostic export already wrote.
     public var drainNewEntries: @Sendable (_ url: URL) async -> [AppActivityLog]
     /// Reads back a previously written per-run jsonl file.
     public var readRunFile: @Sendable (_ url: URL) async throws -> [AppActivityLog]
@@ -27,6 +23,10 @@ public struct LogsClient: Sendable {
     public var nextRunCount: @Sendable (_ date: Date) -> Int
     /// The jsonl file URL for a given run.
     public var currentRunFileURL: @Sendable (_ runCount: Int, _ date: Date) -> URL
+    public var exportDiagnosticLogs: @Sendable (_ scope: DiagnosticExportScope, _ summary: DiagnosticExportSummary)
+        async throws -> URL
+    public var pruneOldRunFiles: @Sendable (_ referenceDate: Date, _ maxAgeDays: Int, _ maxFileCount: Int,
+                                            _ excludingURL: URL?) async -> Int
 }
 
 extension LogsClient {
@@ -35,6 +35,10 @@ extension LogsClient {
     private static let liveDrain = RunLogDrain(
         fetch: readProcessLogEntries(after:),
         append: appendEntries(_:to:)
+    )
+    private static let diagnosticFiles = DiagnosticLogFiles(
+        logsDirectory: FileUtil.logsDirectoryURL,
+        exportDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("EhPandaDiagnostics")
     )
 
     /// Reads activity-log entries emitted by this process since `after` (or since boot when `after`
@@ -92,7 +96,7 @@ extension LogsClient {
     }
 
     public static let live: Self = .init(
-        drainNewEntries: { url in await liveDrain.drain(into: url) },
+        drainNewEntries: { url in await liveDrain.drainForPump(into: url) },
         readRunFile: { url in
             let data = try Data(contentsOf: url)
             let decoder = JSONDecoder()
@@ -105,18 +109,10 @@ extension LogsClient {
                 }
             }
         },
-        listRunFiles: {
-            let directory = FileUtil.logsDirectoryURL
-            return runLogFileNames(in: directory)
-                .compactMap({ RunLogFile(fileURL: directory.appendingPathComponent($0)) })
-                // Newest first across days: counts reset daily, so order by day then count.
-                .sorted(by: { $0.date != $1.date ? $0.date > $1.date : $0.runCount > $1.runCount })
-        },
+        listRunFiles: { DiagnosticLogFiles.runFiles(in: FileUtil.logsDirectoryURL) },
         nextRunCount: { date in
-            let directory = FileUtil.logsDirectoryURL
             let today = RunLogFile.dayString(for: date)
-            let todayCounts = runLogFileNames(in: directory)
-                .compactMap({ RunLogFile(fileURL: directory.appendingPathComponent($0)) })
+            let todayCounts = DiagnosticLogFiles.runFiles(in: FileUtil.logsDirectoryURL)
                 .filter({ RunLogFile.dayString(for: $0.date) == today })
                 .map(\.runCount)
             return (todayCounts.max() ?? 0) + 1
@@ -125,21 +121,17 @@ extension LogsClient {
             FileUtil.logsDirectoryURL.appendingPathComponent(
                 RunLogFile.fileName(date: date, runCount: runCount)
             )
+        },
+        exportDiagnosticLogs: { scope, summary in
+            try await diagnosticFiles.export(scope, summary: summary) { url in
+                await liveDrain.flushForExport(into: url)
+            }
+        },
+        pruneOldRunFiles: { date, days, count, excludingURL in
+            await diagnosticFiles.prune(referenceDate: date, maxAgeDays: days, maxFileCount: count,
+                                        excludingURL: excludingURL)
         }
     )
-}
-
-/// The persisted run-log file names in `directory`, or none when the directory cannot be read.
-///
-/// An unavailable logs directory is the ordinary "nothing persisted yet" answer rather than an
-/// error, and no-names degrades identically for both callers: `listRunFiles` reports no runs, and
-/// `nextRunCount` finds no counts for the day and so falls back to the day's first run.
-private func runLogFileNames(in directory: URL) -> [String] {
-    do {
-        return try FileManager.default.contentsOfDirectory(atPath: directory.path)
-    } catch {
-        return []
-    }
 }
 
 // MARK: API
@@ -163,7 +155,9 @@ extension LogsClient {
         readRunFile: { _ in [] },
         listRunFiles: { [] },
         nextRunCount: { _ in 1 },
-        currentRunFileURL: { _, _ in FileUtil.logsDirectoryURL }
+        currentRunFileURL: { _, _ in FileUtil.logsDirectoryURL },
+        exportDiagnosticLogs: { _, _ in throw CocoaError(.fileNoSuchFile) },
+        pruneOldRunFiles: { _, _, _, _ in 0 }
     )
 
     public static func placeholder<Result>() -> Result { fatalError() }
@@ -173,6 +167,8 @@ extension LogsClient {
         readRunFile: IssueReporting.unimplemented(placeholder: placeholder()),
         listRunFiles: IssueReporting.unimplemented(placeholder: placeholder()),
         nextRunCount: IssueReporting.unimplemented(placeholder: placeholder()),
-        currentRunFileURL: IssueReporting.unimplemented(placeholder: placeholder())
+        currentRunFileURL: IssueReporting.unimplemented(placeholder: placeholder()),
+        exportDiagnosticLogs: IssueReporting.unimplemented(placeholder: placeholder()),
+        pruneOldRunFiles: IssueReporting.unimplemented(placeholder: 0)
     )
 }

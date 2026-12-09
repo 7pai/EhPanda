@@ -145,6 +145,15 @@ public struct Setting: Codable, Equatable, Sendable, SchemaVersioned {
         set { shareAnalyticsData = newValue }
     }
 
+    // Diagnostics
+    /// Older settings omit this key. An absent value keeps verbose logging off.
+    public var enableVerboseDiagnosticLogs: Bool?
+
+    public var isVerboseDiagnosticLogsEnabled: Bool {
+        get { enableVerboseDiagnosticLogs ?? false }
+        set { enableVerboseDiagnosticLogs = newValue }
+    }
+
     // Laboratory
     public var bypassSNIFiltering = false
 }

@@ -1,6 +1,6 @@
 import AppModels
 import Foundation
-import LogsClient
+@testable import LogsClient
 import OSLog
 import Synchronization
 import Testing
@@ -10,7 +10,7 @@ import Testing
 /// nothing at all.
 ///
 /// It lives in this target because `LogsClient` has no test target of its own and its only consumer
-/// — the activity-log pump — is tested here. Everything it touches is public API.
+/// — the activity-log pump — is tested here.
 ///
 /// **Every fetch double here is CURSOR-FAITHFUL**, filtering on the `after` it is handed. A double
 /// that ignored `after` would answer the same entries to every call and could not discriminate a
@@ -46,6 +46,23 @@ struct RunLogDrainTests {
         #expect(first == [entryA, entryB])
         #expect(second.isEmpty)
         #expect(appended.withLock({ $0 }) == [[entryA, entryB]])
+    }
+
+    @Test
+    func exportFlushLeavesItsEntriesForExactlyOnePumpTick() async {
+        let entry = Self.makeLog("about to export", secondsSince1970: 10)
+        let written = Mutex([AppActivityLog]())
+        let drain = RunLogDrain(
+            fetch: { after in entry.date > (after ?? .distantPast) ? [entry] : [] },
+            append: { logs, _ in written.withLock({ $0.append(contentsOf: logs) }) }
+        )
+        await drain.flushForExport(into: Self.fileURL)
+        await drain.flushForExport(into: Self.fileURL)
+        let first = await drain.drainForPump(into: Self.fileURL)
+        let second = await drain.drainForPump(into: Self.fileURL)
+        #expect(written.withLock({ $0 }) == [entry])
+        #expect(first == [entry])
+        #expect(second.isEmpty)
     }
 
     @Test

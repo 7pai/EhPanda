@@ -1,11 +1,13 @@
 import AppComponents
 import AppModels
 import ComposableArchitecture
+import LogsClient
 import OSLog
 import Resources
 import SFSafeSymbols
 import SFSafeSymbolsExt
 import SwiftUI
+import SystemNotification
 
 struct AppActivityLogsView: View {
     @Bindable private var store: StoreOf<AppActivityLogsReducer>
@@ -50,6 +52,11 @@ struct AppActivityLogsView: View {
         .toolbar(content: toolbar)
         .navigationTitle(.appActivityLogsViewTitle)
         .accessibilityNavigationTitleWorkaround()
+        .toast($store.scope(\.$toast, action: \.toast))
+        .sheet(item: $store.exportSheetItem, id: \.absoluteString) { url in
+            ActivityView(activityItems: [url.wrappedValue])
+                .privacyMask()
+        }
         .sheet(isPresented: $isRunPickerPresented) {
             RunPickerSheet(store: store) { isRunPickerPresented = false }
                 .privacyMask()
@@ -58,6 +65,9 @@ struct AppActivityLogsView: View {
 
     @ToolbarContentBuilder
     private func toolbar() -> some ToolbarContent {
+        ToolbarItem(placement: .navigationBarTrailing) {
+            exportMenu
+        }
         ToolbarItem(placement: .navigationBarTrailing) {
             Menu {
                 runMenu
@@ -72,6 +82,30 @@ struct AppActivityLogsView: View {
                 Label(.appActivityLogsViewOpenInFiles, systemSymbol: .folderBadgeGearshape)
             }
         }
+    }
+
+    private var exportMenu: some View {
+        Menu {
+            Button(.appActivityLogsViewExportCurrent) {
+                store.send(.exportLogs(.currentView))
+            }
+            Button(.appActivityLogsViewExportRecent(count: DiagnosticExportScope.defaultRecentRunLimit)) {
+                store.send(.exportLogs(.recentRuns))
+            }
+            Divider()
+            AppToggle(
+                .appActivityLogsViewVerboseDiagnostics,
+                isOn: $store.setting.isVerboseDiagnosticLogsEnabled.sending(\.setVerboseDiagnosticLogs)
+            )
+        } label: {
+            if store.isExporting {
+                ProgressView()
+                    .accessibilityLabel(.appActivityLogsViewExporting)
+            } else {
+                Label(.appActivityLogsViewExport, systemSymbol: .squareAndArrowUp)
+            }
+        }
+        .disabled(store.isExporting)
     }
 
     /// The run selector is a native `Picker`, not a column of hand-drawn checkmark rows.
@@ -113,6 +147,7 @@ struct AppActivityLogsView: View {
             } label: {
                 Label(.appActivityLogsViewMoreLogs, systemSymbol: .ellipsisCalendar)
             }
+            .disabled(store.isExporting)
         }
     }
 
@@ -126,6 +161,15 @@ struct AppActivityLogsView: View {
             label: { title }
         )
         .pickerStyle(.inline)
+    }
+}
+
+private extension StoreOf<AppActivityLogsReducer> {
+    var exportSheetItem: URL? {
+        get { self.exportedFileURL }
+        set {
+            if newValue == nil { send(.dismissExportSheet) }
+        }
     }
 }
 

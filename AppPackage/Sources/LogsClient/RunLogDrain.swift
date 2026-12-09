@@ -32,6 +32,9 @@ public actor RunLogDrain {
     /// The date of the last entry this drain has written. The ONLY writer is the success path of
     /// `drain(into:)`, three lines after the append it belongs to.
     private var cursor: Date?
+    /// An export can flush between pump ticks. The next pump tick still has to publish those
+    /// entries to its live view, even though the cursor has already advanced past them.
+    private var pendingPublication = [AppActivityLog]()
 
     public init(
         fetch: @escaping Fetch,
@@ -69,5 +72,17 @@ public actor RunLogDrain {
         }
         cursor = lastDate
         return entries
+    }
+
+    func flushForExport(into url: URL) {
+        let entries = drain(into: url)
+        pendingPublication.append(contentsOf: entries)
+    }
+
+    func drainForPump(into url: URL) -> [AppActivityLog] {
+        let entries = drain(into: url)
+        guard !pendingPublication.isEmpty else { return entries }
+        defer { pendingPublication = [] }
+        return pendingPublication + entries
     }
 }

@@ -70,15 +70,25 @@ struct AppActivityLogsReducerTests {
 
     @MainActor
     @Test
-    func startPumpTwiceDerivesTheRunOnce() async {
+    func repeatedStartsDeriveTheRunAndPruneOnlyOnce() async {
         let runCountCalls = LockIsolated(0)
+        let pruneCalls = LockIsolated(0)
         let fileURL = URL(fileURLWithPath: "/tmp/ehpanda-20200101-090000-3.jsonl")
+        let now = Date(timeIntervalSince1970: 0)
 
         var client = LogsClient.noop
         client.currentRunFileURL = { _, _ in fileURL }
         client.nextRunCount = { _ in
             runCountCalls.withValue({ $0 += 1 })
             return 3
+        }
+        client.pruneOldRunFiles = { date, days, count, excluded in
+            #expect(date == now)
+            #expect(days == 7)
+            #expect(count == 30)
+            #expect(excluded == fileURL)
+            pruneCalls.withValue({ $0 += 1 })
+            return 0
         }
 
         let storage = InMemoryStorage()
@@ -114,7 +124,15 @@ struct AppActivityLogsReducerTests {
             }
             await store.finish()
 
+            await store.send(.startPump) {
+                $0.isPumpRunning = true
+            }
+            await store.send(.pausePump) {
+                $0.isPumpRunning = false
+            }
+            await store.finish()
             #expect(runCountCalls.value == 1)
+            #expect(pruneCalls.value == 1)
         }
     }
 
@@ -296,6 +314,109 @@ struct AppActivityLogsReducerTests {
             }
             #expect(store.state.displayedLogs == [hello])
         }
+    }
+
+    @MainActor
+    @Test
+    func verboseToggleWritesThroughToPersistedSettings() async {
+        let defaults = UserDefaults.inMemory
+        await withDependencies {
+            $0.defaultAppStorage = defaults
+        } operation: {
+            @SharedReader(.setting) var persisted: Setting
+            let store = TestStore(initialState: .init(), reducer: AppActivityLogsReducer.init) {
+                $0.defaultAppStorage = defaults
+            }
+            for enabled in [true, false] {
+                await store.send(.setVerboseDiagnosticLogs(enabled)) {
+                    $0.$setting.withLock({ $0.isVerboseDiagnosticLogsEnabled = enabled })
+                }
+                #expect(persisted.enableVerboseDiagnosticLogs == enabled)
+            }
+        }
+    }
+
+    @MainActor
+    @Test
+    func exportSelectedRunPresentsAndDismissesShareSheet() async {
+        let selected = URL(fileURLWithPath: "/tmp/ehpanda-20200101-090000-1.jsonl")
+        let current = URL(fileURLWithPath: "/tmp/ehpanda-20200101-100000-2.jsonl")
+        let output = URL(fileURLWithPath: "/tmp/diagnostics.log")
+        let now = Date(timeIntervalSince1970: 42)
+        let defaults = UserDefaults.inMemory
+        let storage = InMemoryStorage()
+        await withDependencies {
+            $0.defaultAppStorage = defaults
+            $0.defaultInMemoryStorage = storage
+        } operation: {
+            @Shared(.appActivityLogsCurrentRun) var currentRun
+            $currentRun.withLock({ $0 = RunLogFile(url: current, date: now, runCount: 2) })
+            var state = AppActivityLogsReducer.State()
+            state.selectedRun = selected
+            state.previousRuns = [RunLogFile(url: selected, date: now, runCount: 1)]
+            state.$setting.withLock {
+                $0.galleryHost = .exhentai
+                $0.downloadThreadLimit = 3
+                $0.downloadAllowCellular = false
+                $0.downloadAutoRetryFailedPages = false
+                $0.bypassSNIFiltering = true
+                $0.isVerboseDiagnosticLogsEnabled = true
+            }
+            let store = TestStore(initialState: state, reducer: AppActivityLogsReducer.init) {
+                $0.defaultAppStorage = defaults
+                $0.defaultInMemoryStorage = storage
+                $0.date = .constant(now)
+                $0.logsClient = .noop
+                $0.logsClient.exportDiagnosticLogs = { scope, summary in
+                    #expect(scope == .currentView(selectedRunURL: selected, currentRunURL: current))
+                    #expect(summary.exportDate == now)
+                    #expect(summary.galleryHost == .exhentai)
+                    #expect(summary.downloadThreadLimit == 3)
+                    #expect(!summary.downloadAllowCellular)
+                    #expect(!summary.downloadAutoRetryFailedPages)
+                    #expect(summary.bypassSNIFiltering)
+                    #expect(summary.verboseDiagnostics)
+                    #expect(summary.runFileCount == 2)
+                    return output
+                }
+            }
+
+            await store.send(.exportLogs(.currentView)) {
+                $0.isExporting = true
+            }
+            await store.receive(.exportLogsDone(.success(output))) {
+                $0.isExporting = false
+                $0.exportedFileURL = output
+            }
+            // A second request must not replace the file that the share sheet is still reading.
+            await store.send(.exportLogs(.recentRuns))
+            await store.send(.dismissExportSheet) {
+                $0.exportedFileURL = nil
+            }
+            await store.finish()
+        }
+    }
+
+    @MainActor
+    @Test
+    func failedRecentExportShowsErrorAndReenablesExport() async {
+        let store = TestStore(initialState: .init(), reducer: AppActivityLogsReducer.init) {
+            $0.date = .constant(.distantPast)
+            $0.logsClient = .noop
+            $0.logsClient.exportDiagnosticLogs = { scope, _ in
+                #expect(scope == .recentRuns(limit: 5, currentRunURL: nil))
+                throw AppError.fileOperationFailed("")
+            }
+        }
+        await store.send(.exportLogs(.recentRuns)) {
+            $0.isExporting = true
+        }
+        await store.receive(.exportLogsDone(.failure(.fileOperationFailed("")))) {
+            $0.isExporting = false
+            $0.toast = .error(caption: .appActivityLogsViewExportFailed)
+        }
+        #expect(store.state.exportedFileURL == nil)
+        await store.finish()
     }
 
     private func makeLog(

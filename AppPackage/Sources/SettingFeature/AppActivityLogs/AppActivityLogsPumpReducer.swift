@@ -77,22 +77,25 @@ public struct AppActivityLogsPumpReducer: Sendable {
                 }
                 state.isPumpRunning = true
 
-                return .run { [logs = state.$currentRunLogs, fileURL = run.url, runCount = run.runCount] _ in
+                return .run { [logs = state.$currentRunLogs] _ in
                     if isFirstStart {
-                        let appVersion = Bundle.main
-                            .object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "(null)"
+                        @SharedReader(.setting) var setting: Setting
+                        let verbose = setting.isVerboseDiagnosticLogsEnabled
                         logger.log(
                             """
                             App activity logging started.
-                            Run \(runCount, privacy: .public)
-                            App Version \(appVersion, privacy: .public)
+                            Run \(run.runCount, privacy: .public)
+                            App Version \(AppInfo.version, privacy: .public)
+                            Build \(AppInfo.build, privacy: .public)
+                            VerboseDiagnostics \(verbose, privacy: .public)
                             OS \(ProcessInfo.processInfo.operatingSystemVersionString, privacy: .public)
                             """
                         )
                     }
 
-                    while !Task.isCancelled {
-                        let batch = await logsClient.drainNewEntries(fileURL)
+                    var pruneAfterDrain = isFirstStart
+                    repeat {
+                        let batch = await logsClient.drainNewEntries(run.url)
                         if !batch.isEmpty {
                             // Published by mutating the captured shared value directly rather than
                             // through `send`: `Send` is a no-op once this effect is cancelled, and
@@ -100,9 +103,17 @@ public struct AppActivityLogsPumpReducer: Sendable {
                             // file already holds. The drain has already written it.
                             logs.withLock({ $0.append(contentsOf: batch) })
                         }
+                        if pruneAfterDrain {
+                            // The first append creates the run file, so it counts toward the retention limit.
+                            let removed = await logsClient.pruneOldRunFiles(run.date, 7, 30, run.url)
+                            if removed > 0 {
+                                logger.notice("Pruned \(removed, privacy: .public) historical run log files.")
+                            }
+                            pruneAfterDrain = false
+                        }
                         // A cancelled sleep throws `CancellationError`, which `.run` swallows.
                         try await clock.sleep(for: .seconds(5))
-                    }
+                    } while !Task.isCancelled
                 }
                 .cancellable(id: CancelID.pump)
 
