@@ -78,13 +78,24 @@ private extension DownloadsView {
             LoadingView()
 
         default:
+            let downloads = store.filteredDownloads
             List {
+                if !downloads.isEmpty {
+                    let bytes = downloads.reduce(Int64.zero, { $0 + $1.diskSizeBytes })
+                    AdaptiveStack(hSpaceBetween: true, vSpacing: 2) {
+                        Text(.offlineGalleryCount(count: downloads.count))
+                        Text(.storageUsed(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)))
+                    }
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine)
+                }
                 // Scoped per row so each one carries its own delete confirmation. The collection
                 // is filtered rather than the state, because `.forEach` composes over the stored
                 // rows: a row hidden by the keyword or folder filter still exists, it is simply
                 // not rendered. Keyed on `state.id` because a `Store` is `Identifiable` by its own
                 // object identity, which is not the row's gid.
-                ForEach(visibleRows, id: \.state.id) { rowStore in
+                ForEach(visibleRows(for: downloads), id: \.state.id) { rowStore in
                     DownloadRow(
                         store: store,
                         rowStore: rowStore,
@@ -103,7 +114,7 @@ private extension DownloadsView {
             // keyword filter change — so the deletion reads as the standard List collapse instead
             // of the snapshot snapping the row out with no transition at all.
             // Under Reduce Motion the row snaps out instead of collapsing; delete flow and manifest unchanged.
-            .animation(reduceMotion ? nil : .default, value: store.filteredDownloads.map(\.id))
+            .animation(reduceMotion ? nil : .default, value: downloads.map(\.id))
         }
     }
 
@@ -112,15 +123,15 @@ private extension DownloadsView {
     }
 
     /// The row stores the current keyword and folder filter admit.
-    private var visibleRows: [StoreOf<DownloadRowFeature>] {
-        let visible = Set(store.filteredDownloads.map(\.id))
+    private func visibleRows(for downloads: [DownloadedGallery]) -> [StoreOf<DownloadRowFeature>] {
+        let visible = Set(downloads.map(\.id))
         return store.scope(\.rows, action: \.rows).filter({ visible.contains($0.state.id) })
     }
 
     private func restoreInspectorFocus() {
         defer { inspectorOriginID = nil }
         guard let inspectorOriginID,
-              visibleRows.contains(where: { $0.state.id == inspectorOriginID })
+              store.filteredDownloads.contains(where: { $0.id == inspectorOriginID })
         else { return }
         focusedRowID = inspectorOriginID
     }

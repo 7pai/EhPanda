@@ -6,9 +6,8 @@ import Testing
 
 /// The coordinator-owned heartbeat that re-pushes a live session's current pair (G-15-2D).
 ///
-/// **What it is for.** Progress reaches the card only when a page lands, and the shipped worker
-/// count is one — so a single slow page freezes the numerator for as long as that page takes, and
-/// the scheduler force-expires the tasks reporting the least progress. Re-pushing the same pair
+/// **What it is for.** When every active transfer is waiting on the network, the card's numerator
+/// stalls and the scheduler can force-expire the tasks reporting the least progress. Re-pushing the same pair
 /// every ten seconds says "still working" without inventing progress.
 ///
 /// Every case drives an injected `TestClock`, so nothing here sleeps. The two NEGATIVE cases prove

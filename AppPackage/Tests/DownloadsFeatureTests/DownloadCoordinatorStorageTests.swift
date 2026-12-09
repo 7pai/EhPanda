@@ -727,12 +727,25 @@ struct DownloadCoordinatorStorageTests: DownloadFeatureTestCase {
             )
         )
         let folderURL = storage.folderURL(relativePath: folderRelativePath)
+        let manifestURL = storage.manifestURL(relativePath: folderRelativePath)
+        let extra = folderURL.appendingPathComponent("notes")
+        try Data([1, 2]).write(to: extra)
+        try FileManager.default.createSymbolicLink(
+            at: folderURL.appendingPathComponent("alias"), withDestinationURL: extra
+        )
+        try FileManager.default.createDirectory(
+            at: folderURL.appendingPathComponent("subfolder"), withIntermediateDirectories: false
+        )
+        await manager.reloadDownloadIndex()
+        let initial = try #require(await manager.fetchDownload(gid: "840"))
+        let initialManifestSize = try Data(contentsOf: manifestURL).count
+        #expect(initial.diskSizeBytes == Int64(initialManifestSize + 2))
+
         let pageRelativePath = "840_token_1.jpg"
         try Data([0x01, 0x02, 0x03]).write(
             to: folderURL.appendingPathComponent(pageRelativePath),
             options: .atomic
         )
-        await manager.reloadDownloadIndex()
         var pendingResolvedPages = [
             DownloadCoordinator.PageResult(
                 index: 1,
@@ -756,6 +769,8 @@ struct DownloadCoordinatorStorageTests: DownloadFeatureTestCase {
         #expect(manifest.pages[1]?.hasPrefix("sha256:") == true)
         #expect(manifest.pages[2] == "")
         #expect(download.completedPageCount == 1)
+        let updatedManifestSize = try Data(contentsOf: manifestURL).count
+        #expect(download.diskSizeBytes == Int64(updatedManifestSize + 2 + 3))
     }
 
     @Test

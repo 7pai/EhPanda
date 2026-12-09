@@ -68,7 +68,7 @@ extension DownloadClient {
             fileURL: storage.backgroundTaskRegistryURL()
         )
         let completionReceiver = BackgroundPageCompletionReceiver()
-        let pageDownloader = DownloadPageDownloader.background(
+        let background = DownloadPageDownloader.background(
             identifier: DownloadBackgroundSessionEvents.pageSessionIdentifier,
             taskStore: backgroundTaskStore,
             holdingDirectory: storage.backgroundTransferHoldingDirectoryURL(),
@@ -89,7 +89,7 @@ extension DownloadClient {
         let manager = DownloadCoordinator(
             storage: storage,
             urlSession: urlSession,
-            pageDownloader: pageDownloader,
+            pageDownloader: .adaptive(foreground: .foregroundStreaming(), background: background),
             backgroundTaskStore: backgroundTaskStore,
             backgroundProcessingClient: .live,
             downloadOptionsProvider: {

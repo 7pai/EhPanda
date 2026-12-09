@@ -19,17 +19,20 @@ public struct GalleryDetailCell: View {
     private let coverSource: CoverSource
     private let translateAction: ((String) -> TagTranslationLookup)?
     private let downloadBadge: DownloadBadge?
+    private let downloadSubtitle: LocalizedStringResource?
 
     public init(
         gallery: Gallery,
         coverSource: CoverSource = .dynamic,
         translateAction: ((String) -> TagTranslationLookup)? = nil,
-        downloadBadge: DownloadBadge? = nil
+        downloadBadge: DownloadBadge? = nil,
+        downloadSubtitle: LocalizedStringResource? = nil
     ) {
         self.gallery = gallery
         self.coverSource = coverSource
         self.translateAction = translateAction
         self.downloadBadge = downloadBadge
+        self.downloadSubtitle = downloadSubtitle
     }
 
     private var resolvedCoverURL: URL? {
@@ -47,7 +50,8 @@ public struct GalleryDetailCell: View {
             resolvedCoverURL: resolvedCoverURL,
             colorScheme: colorScheme,
             translateAction: translateAction,
-            downloadBadge: downloadBadge
+            downloadBadge: downloadBadge,
+            downloadSubtitle: downloadSubtitle
         )
     }
 }
@@ -61,19 +65,22 @@ private struct GalleryDetailCellContent: View {
     private let colorScheme: ColorScheme
     private let translateAction: ((String) -> TagTranslationLookup)?
     private let downloadBadge: DownloadBadge?
+    private let downloadSubtitle: LocalizedStringResource?
 
     init(
         gallery: Gallery,
         resolvedCoverURL: URL?,
         colorScheme: ColorScheme,
         translateAction: ((String) -> TagTranslationLookup)?,
-        downloadBadge: DownloadBadge?
+        downloadBadge: DownloadBadge?,
+        downloadSubtitle: LocalizedStringResource?
     ) {
         self.gallery = gallery
         self.resolvedCoverURL = resolvedCoverURL
         self.colorScheme = colorScheme
         self.translateAction = translateAction
         self.downloadBadge = downloadBadge
+        self.downloadSubtitle = downloadSubtitle
     }
 
     private var tagColor: Color {
@@ -186,6 +193,12 @@ private struct GalleryDetailCellContent: View {
             uploaderAndLanguage
             tagCloud
             ratingAndPageCount
+            if let downloadSubtitle {
+                Text(downloadSubtitle)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             categoryAndDate
         }
         .drawingGroup()

@@ -8,6 +8,8 @@ public struct DownloadedGallery: Identifiable, Equatable, Sendable {
     public let folderName: String
     public let localCoverURL: URL?
     public let localPageURLs: [Int: URL]
+    public let diskSizeBytes: Int64
+    public let downloadBytesPerSecond: Int64?
     public let displayStatus: DownloadDisplayStatus
     public let lastDownloadedDate: Date?
     public let lastError: DownloadFailure?
@@ -39,13 +41,18 @@ public struct DownloadedGallery: Identifiable, Equatable, Sendable {
         modificationDate: Date?,
         displayStatus: DownloadDisplayStatus,
         lastError: DownloadFailure? = nil,
-        runProgress: DownloadRunProgress? = nil
+        runProgress: DownloadRunProgress? = nil,
+        diskSizeBytes: Int64 = 0,
+        downloadBytesPerSecond: Int64? = nil
     ) {
         self.manifest = manifest
         self.folderURL = folderURL
         self.folderName = folderName
         self.localCoverURL = localCoverURL
         self.localPageURLs = localPageURLs
+        self.diskSizeBytes = diskSizeBytes
+        self.downloadBytesPerSecond = displayStatus == .active && (downloadBytesPerSecond ?? 0) > 0
+            ? downloadBytesPerSecond : nil
         self.displayStatus = displayStatus
         self.lastDownloadedDate = modificationDate
         self.lastError = lastError

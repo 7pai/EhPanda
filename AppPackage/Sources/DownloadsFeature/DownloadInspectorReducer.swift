@@ -157,7 +157,7 @@ public struct DownloadInspectorReducer: Sendable {
                         pages: inspection.pages
                     ))
                 }
-                guard previousDownload != latestDownload else { return .none }
+                guard previousDownload?.hasSameInspection(as: latestDownload) != true else { return .none }
                 return .send(.loadInspection)
 
             case .retryPages(let indices):
@@ -271,6 +271,16 @@ public struct DownloadInspectorReducer: Sendable {
             }
         }
         .ifLet(\.$toast, action: \.toast)
+    }
+}
+
+private extension DownloadedGallery {
+    /// A throughput tick updates the header above. Only a changed gallery snapshot needs fresh page probes.
+    func hasSameInspection(as other: Self) -> Bool {
+        manifest == other.manifest && folderURL == other.folderURL && folderName == other.folderName
+            && localCoverURL == other.localCoverURL && localPageURLs == other.localPageURLs
+            && displayStatus == other.displayStatus && lastDownloadedDate == other.lastDownloadedDate
+            && lastError == other.lastError && runProgress == other.runProgress && diskSizeBytes == other.diskSizeBytes
     }
 }
 

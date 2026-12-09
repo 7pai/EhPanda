@@ -563,6 +563,7 @@ extension DownloadCoordinator {
         continuedSessionTask = nil
         continuedSessionHeartbeatTask?.cancel()
         continuedSessionHeartbeatTask = nil
+        updatePageTransferWatchdog()
         lastProgressPushDate = nil
         lastPushedCompletedPageCount = 0
         retiredSessionPages = [:]

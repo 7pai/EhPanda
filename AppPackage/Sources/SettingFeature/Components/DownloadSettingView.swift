@@ -17,7 +17,7 @@ struct DownloadSettingView: View {
                             .contentTransition(.numericText(value: Double(setting.downloadThreadLimit)))
                             .animation(.default, value: setting.downloadThreadLimit)
                     }
-                    Slider(value: downloadThreadLimitValue, in: 1...5, step: 1)
+                    Slider(value: downloadThreadLimitValue, in: 1...10, step: 1)
                 }
                 AppToggle(
                     .retryFailedPagesAutomatically,

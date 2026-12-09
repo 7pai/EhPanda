@@ -121,7 +121,7 @@ public struct Setting: Codable, Equatable, Sendable, SchemaVersioned {
     }
 
     // Downloads
-    public static let downloadThreadLimitDefaultValue = 1
+    public static let downloadThreadLimitDefaultValue = 4
     public static let downloadAllowCellularDefaultValue = true
     public static let downloadAutoRetryFailedPagesDefaultValue = true
 
@@ -163,7 +163,8 @@ extension Setting {
         .init(
             threadLimit: downloadThreadLimit,
             allowCellular: downloadAllowCellular,
-            autoRetryFailedPages: downloadAutoRetryFailedPages
+            autoRetryFailedPages: downloadAutoRetryFailedPages,
+            verboseDiagnostics: isVerboseDiagnosticLogsEnabled
         )
     }
 }

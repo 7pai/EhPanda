@@ -7,18 +7,21 @@ public struct DownloadRequestOptions: Equatable, Sendable {
     public var threadLimit = Setting.downloadThreadLimitDefaultValue
     public var allowCellular = Setting.downloadAllowCellularDefaultValue
     public var autoRetryFailedPages = Setting.downloadAutoRetryFailedPagesDefaultValue
+    public var verboseDiagnostics: Bool
 
     public init(
         threadLimit: Int = Setting.downloadThreadLimitDefaultValue,
         allowCellular: Bool = Setting.downloadAllowCellularDefaultValue,
-        autoRetryFailedPages: Bool = Setting.downloadAutoRetryFailedPagesDefaultValue
+        autoRetryFailedPages: Bool = Setting.downloadAutoRetryFailedPagesDefaultValue,
+        verboseDiagnostics: Bool = false
     ) {
         self.threadLimit = threadLimit
         self.allowCellular = allowCellular
         self.autoRetryFailedPages = autoRetryFailedPages
+        self.verboseDiagnostics = verboseDiagnostics
     }
 
     public var workerCount: Int {
-        threadLimit
+        min(max(threadLimit, 1), 10)
     }
 }

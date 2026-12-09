@@ -24,6 +24,8 @@ private let logger = Logger(category: .init(describing: DownloadCoordinator.self
 /// and every one of them is reset by `beginPageTransfer`, so a retry measures its own time to first
 /// byte, its own idle time, and cancels its own task. Only `creditedSubunits` crosses attempts.
 struct InFlightPageTransfer: Sendable {
+    var attemptID: UUID
+    var bytesWritten: Int64 = 0
     /// This page's earned sub-page credit, in `ContinuedProcessingSession.subunitsPerUnit` per
     /// page. Monotone while the entry lives.
     ///
@@ -45,7 +47,7 @@ struct InFlightPageTransfer: Sendable {
     var lastByteDate: Date?
     var isTransferring: Bool
     /// Whether this attempt has already been reported as starved, so the heartbeat's repeated
-    /// sweeps report it once rather than every ten seconds.
+    /// sweeps report it once per attempt.
     var stallLogged = false
     /// Whether the heartbeat's sweep gave up on this attempt. Set in the same synchronous stretch
     /// that cancels it, and read by `rawPageDownloadResponse` to tell an abandonment from the
@@ -62,8 +64,7 @@ struct InFlightPageTransfer: Sendable {
     /// How long this attempt has been silent at `date`: the interval since its last byte, or since
     /// it started when no byte has arrived at all.
     ///
-    /// ONE definition, applied by the sweep to both thresholds, so the ten-second log and the
-    /// sixty-second abandonment can never disagree about what "without bytes" means.
+    /// Both the stall report and the abandonment decision measure this interval.
     func idleInterval(at date: Date) -> TimeInterval {
         date.timeIntervalSince(lastByteDate ?? startDate)
     }
@@ -76,14 +77,19 @@ extension DownloadCoordinator {
     /// Everything about the ATTEMPT is reset and the earned credit is deliberately kept: the page
     /// is the unit the card reports on, and a retry is the same page continuing rather than a new
     /// one starting.
-    func beginPageTransfer(gid: String, pageIndex: Int) {
+    @discardableResult
+    func beginPageTransfer(gid: String, pageIndex: Int) -> UUID {
         let startDate = now()
+        let attemptID = UUID()
         var transfer = inFlightPageTransfers[gid]?[pageIndex] ?? InFlightPageTransfer(
+            attemptID: attemptID,
             startDate: startDate,
             startedInBackground: isSceneInBackground,
             isTransferring: true
         )
         transfer.startDate = startDate
+        transfer.attemptID = attemptID
+        transfer.bytesWritten = 0
         transfer.startedInBackground = isSceneInBackground
         transfer.firstByteDate = nil
         transfer.lastByteDate = nil
@@ -92,14 +98,17 @@ extension DownloadCoordinator {
         transfer.isAbandoned = false
         transfer.attempt = nil
         inFlightPageTransfers[gid, default: [:]][pageIndex] = transfer
+        updatePageTransferWatchdog()
+        return transfer.attemptID
     }
 
     /// Closes the attempt, and reports a transfer that ended having never received a byte.
     ///
     /// The entry itself survives: whether this page's credit stays, is traded for whole-page credit
     /// or is withdrawn is decided by the outcome downstream, not by the transfer stopping.
-    func endPageTransfer(gid: String, pageIndex: Int) {
-        guard var transfer = inFlightPageTransfers[gid]?[pageIndex] else { return }
+    func endPageTransfer(gid: String, pageIndex: Int, attemptID: UUID? = nil) {
+        guard var transfer = inFlightPageTransfers[gid]?[pageIndex],
+              attemptID == nil || transfer.attemptID == attemptID else { return }
         transfer.isTransferring = false
         let elapsed = now().timeIntervalSince(transfer.startDate)
         if transfer.firstByteDate == nil,
@@ -115,6 +124,7 @@ extension DownloadCoordinator {
             )
         }
         inFlightPageTransfers[gid]?[pageIndex] = transfer
+        updatePageTransferWatchdog()
     }
 
     /// Credits one transfer's running byte total and, at most once per
@@ -131,16 +141,21 @@ extension DownloadCoordinator {
         gid: String,
         pageIndex: Int,
         bytesWritten: Int64,
-        bytesExpected: Int64
+        bytesExpected: Int64,
+        attemptID: UUID? = nil
     ) async {
-        guard var transfer = inFlightPageTransfers[gid]?[pageIndex] else { return }
-        if bytesWritten > 0 {
+        guard var transfer = inFlightPageTransfers[gid]?[pageIndex],
+              attemptID == nil || transfer.attemptID == attemptID else { return }
+        let byteDate = now()
+        if downloadSpeeds[gid, default: .init()].record(
+            bytesWritten: bytesWritten, previous: &transfer.bytesWritten, at: byteDate
+        ) {
             // ONE read of the clock stamps both dates, so "when the first byte arrived" and "when
             // the last byte arrived" are the same instant for the first report rather than two
             // instants a scheduling gap apart. Stamped on the same path that grows the credit
             // below, so nothing can move the credit without also moving the idle basis.
-            let byteDate = now()
             transfer.lastByteDate = byteDate
+            startSpeedUpdatesIfNeeded()
             if transfer.firstByteDate == nil {
                 transfer.firstByteDate = byteDate
                 logFirstPageTransferBytes(
@@ -203,12 +218,9 @@ extension DownloadCoordinator {
     /// deliberately bypass those.
     ///
     /// Two consequences, both accepted rather than special-cased:
-    /// - With auto-retry on (the default) a persistently starved page fails after two attempts,
-    ///   roughly two minutes plus resolution latency; with the user's auto-retry off it fails after
-    ///   one, like every other network failure under that setting. The setting governs.
+    /// - The user's auto-retry preference controls the number of failover attempts.
     /// - A transfer the SYSTEM has merely deferred — a discretionary background transfer waiting
-    ///   its turn — is treated exactly like a hung one. That is inside the sixty-second rule as
-    ///   decided, and the page stays retryable through the record's own retry surface.
+    ///   its turn — is treated like a hung one. The page remains eligible for manual retry.
     ///
     /// Cancelling is the LAST thing it does, after the entry is written back and the line is
     /// logged, so the attempt's catch cannot observe a half-updated entry and mistake this for the
@@ -260,6 +272,12 @@ extension DownloadCoordinator {
     /// Drops every in-flight entry for a gallery whose run has exited.
     func retireInFlightPageTransfers(gid: String) {
         inFlightPageTransfers[gid] = nil
+        updatePageTransferWatchdog()
+        downloadSpeeds[gid] = nil
+        if downloadSpeeds.isEmpty {
+            speedUpdateTask?.cancel()
+            speedUpdateTask = nil
+        }
     }
 
     /// The sub-page credit that belongs beside `snapshot`'s pushed pair.
@@ -314,11 +332,11 @@ extension DownloadCoordinator {
     }
 
     /// The ONE site that reports a starved transfer, shared by both detectors (PD-5): the
-    /// heartbeat's sweep of transfers still running, and `endPageTransfer`'s check on the way out —
+    /// sweep of transfers still running, and `endPageTransfer`'s check on the way out —
     /// so a transfer the expiry's pause sweep cancelled still says how long it starved.
     ///
-    /// `outcome` is a closed three-value vocabulary: `still transferring` (the sweep's ten-second
-    /// report), `abandoned` (the sweep gave up at sixty and cancelled the attempt, G-15-2I) and
+    /// `outcome` is a closed three-value vocabulary: `still transferring` (the sweep's stall
+    /// report), `abandoned` (the sweep cancelled the silent attempt, G-15-2I) and
     /// `ended` (the transfer stopped having never received a byte). Adding the abandonment added no
     /// second masked site, which is the whole reason it routes through here.
     func logStarvedPageTransfer(
@@ -347,8 +365,7 @@ extension DownloadCoordinator {
     /// The ONE conversion behind every `elapsedMilliseconds` argument the transfer logs take.
     ///
     /// Internal rather than `private` because the heartbeat's `sweepStarvedPageTransfers` is in
-    /// another file and reports the same quantity: with two spellings of it, the ten-second line
-    /// and the sixty-second one could round a shared interval differently.
+    /// another file and reports the same quantity as the transfer's final stall log.
     static func milliseconds(_ interval: TimeInterval) -> Int {
         Int((interval * 1000).rounded())
     }

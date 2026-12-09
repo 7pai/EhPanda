@@ -8,14 +8,22 @@ extension DownloadCoordinator {
         context: PageDownloadContext,
         preferredRelativePath: String?
     ) async throws -> PageResult {
+        var diagnostics = context.options.verboseDiagnostics ? PageDownloadDiagnostics() : nil
+        defer {
+            diagnostics?.log(
+                pageIndex: index, workers: context.options.workerCount,
+                transfer: inFlightPageTransfers[context.payload.gallery.gid]?[index], date: now()
+            )
+        }
         guard let source = context.source else {
             throw AppError.notFound
         }
-        let attempts = context.options.autoRetryFailedPages ? 2 : 1
+        let attempts = context.options.autoRetryFailedPages ? 3 : 1
         var capturedError: AppError = .unknown
         var failover: ResolvedImageSource?
 
-        for _ in 0..<attempts {
+        for attempt in 1...attempts {
+            diagnostics?.beginAttempt(attempt, date: now())
             do {
                 let resolved = try await resolvedImageSource(
                     index: index,
@@ -24,6 +32,7 @@ extension DownloadCoordinator {
                     source: source,
                     failover: failover
                 )
+                diagnostics?.resolveEnd = now()
                 failover = resolved
                 if let result = try await attemptResolvedCacheRestore(
                     index: index,
@@ -31,21 +40,29 @@ extension DownloadCoordinator {
                     context: context,
                     preferredRelativePath: preferredRelativePath
                 ) {
+                    diagnostics?.outcome = "completed"
+                    diagnostics?.fileURL = context.folderURL.appendingPathComponent(result.relativePath)
                     return result
                 }
-                return try await downloadAndSavePage(
+                diagnostics?.downloadStart = now()
+                let result = try await downloadAndSavePage(
                     index: index,
                     resolvedImageSource: resolved,
                     context: context,
                     preferredRelativePath: preferredRelativePath
                 )
+                diagnostics?.outcome = "completed"
+                diagnostics?.fileURL = context.folderURL.appendingPathComponent(result.relativePath)
+                return result
             } catch is CancellationError {
+                diagnostics?.outcome = "cancelled"
                 throw CancellationError()
             } catch let error as AppError {
                 capturedError = error
                 guard error.isRetryable else { throw error }
             } catch {
                 if Self.isCancellationLikeError(error) {
+                    diagnostics?.outcome = "cancelled"
                     throw CancellationError()
                 }
                 throw error

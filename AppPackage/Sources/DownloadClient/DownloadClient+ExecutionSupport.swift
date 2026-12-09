@@ -214,28 +214,20 @@ extension DownloadCoordinator {
         // fallback is deliberately not copied: retargeting a thumbnail request at the host root is a
         // behavior change, and this guard is behavior-identical.
         guard let galleryURL = payload.gallery.galleryURL else { throw AppError.notFound }
-        let requiredPageNumbers = Array(
-            Set(requiredPageIndices.map {
-                payload.previewConfig.pageNumber(index: $0)
-            })
-        )
-        .sorted()
-        var thumbnailURLs = [Int: URL]()
-        for pageNumber in requiredPageNumbers {
-            let pageURLs = try await ThumbnailURLsRequest(
-                galleryURL: galleryURL,
-                pageNum: pageNumber,
-                urlSession: urlSession,
-                allowsCellular: options.allowCellular
-            )
-            .response()
-            thumbnailURLs
-                .merge(pageURLs, uniquingKeysWith: { _, new in new })
+        guard let firstIndex = requiredPageIndices.first else { throw AppError.notFound }
+        let preview = payload.previewConfig
+        let firstPageNumber = preview.pageNumber(index: firstIndex)
+        let fetchPage: LazyNormalPageSource.FetchPage = { [urlSession, metadataLimiter] pageNumber in
+            try await metadataLimiter.withPermit {
+                try await ThumbnailURLsRequest(
+                    galleryURL: galleryURL, pageNum: pageNumber,
+                    urlSession: urlSession, allowsCellular: options.allowCellular
+                )
+                .response()
+            }
         }
-        guard let firstURL = requiredPageIndices.lazy
-                .compactMap({ thumbnailURLs[$0] }).first
-                ?? thumbnailURLs.values.first
-        else {
+        let urls = try await fetchPage(firstPageNumber)
+        guard let firstURL = urls[firstIndex] ?? urls.values.first else {
             throw AppError.notFound
         }
         if GalleryURLParser.isMPVURL(firstURL) {
@@ -246,8 +238,10 @@ extension DownloadCoordinator {
             )
             .response()
             return .mpv(key: mpvKey, imageKeys: imageKeys)
-        } else {
-            return .normal(thumbnailURLs)
+        }
+        let directory = LazyNormalPageSource(firstPageNumber: firstPageNumber, firstPage: urls, fetchPage: fetchPage)
+        return .paged { page in
+            try await directory.thumbnailURL(index: page, pageNumber: preview.pageNumber(index: page))
         }
     }
 
@@ -760,13 +754,38 @@ extension DownloadCoordinator {
         source: ResolvedSource,
         failover: ResolvedImageSource? = nil
     ) async throws -> ResolvedImageSource {
+        let thumbnailURL: URL?
         switch source {
-        case .normal(let thumbnailURLs):
-            guard let thumbnailURL = thumbnailURLs[page] else {
+        case .normal(let urls):
+            thumbnailURL = urls[page]
+        case .paged(let lookup):
+            thumbnailURL = try await lookup(page)
+        case .mpv(let mpvKey, let imageKeys):
+            guard let gid = Int(payload.gallery.gid), let imageKey = imageKeys[page] else {
                 throw AppError.notFound
             }
+            let response = try await metadataLimiter.withPermit { [urlSession] in
+                try await GalleryMPVImageURLRequest(
+                    host: payload.host,
+                    gid: gid,
+                    index: page,
+                    mpvKey: mpvKey,
+                    mpvImageKey: imageKey,
+                    skipServerIdentifier: failover?.mpvSkipServerIdentifier,
+                    urlSession: urlSession,
+                    allowsCellular: options.allowCellular,
+                    requiresSkipServerIdentifier: failover != nil
+                )
+                .response()
+            }
+            return .init(imageURL: response.imageURL, mpvSkipServerIdentifier: response.skipServerIdentifier)
+        }
+
+        guard let thumbnailURL else { throw AppError.notFound }
+        return try await metadataLimiter.withPermit { [urlSession] in
+            let imageURLs: [Int: URL]
             if let failover {
-                let (imageURLs, _) = try await GalleryNormalImageURLRefetchRequest(
+                (imageURLs, _) = try await GalleryNormalImageURLRefetchRequest(
                     host: payload.host,
                     index: page,
                     pageNum: 0,
@@ -777,45 +796,14 @@ extension DownloadCoordinator {
                     allowsCellular: options.allowCellular
                 )
                 .response()
-                guard let imageURL = imageURLs[page] else {
-                    throw AppError.notFound
-                }
-                return .init(imageURL: imageURL, mpvSkipServerIdentifier: nil)
+            } else {
+                (imageURLs, _) = try await GalleryNormalImageURLsRequest(
+                    thumbnailURLs: [page: thumbnailURL], urlSession: urlSession, allowsCellular: options.allowCellular
+                )
+                .response()
             }
-            let (imageURLs, _) = try await GalleryNormalImageURLsRequest(
-                thumbnailURLs: [page: thumbnailURL],
-                urlSession: urlSession,
-                allowsCellular: options.allowCellular
-            )
-            .response()
-            guard let imageURL = imageURLs[page] else {
-                throw AppError.notFound
-            }
+            guard let imageURL = imageURLs[page] else { throw AppError.notFound }
             return .init(imageURL: imageURL, mpvSkipServerIdentifier: nil)
-
-        case .mpv(let mpvKey, let imageKeys):
-            guard let gid = Int(payload.gallery.gid) else {
-                throw AppError.notFound
-            }
-            guard let imageKey = imageKeys[page] else {
-                throw AppError.notFound
-            }
-            let response = try await GalleryMPVImageURLRequest(
-                host: payload.host,
-                gid: gid,
-                index: page,
-                mpvKey: mpvKey,
-                mpvImageKey: imageKey,
-                skipServerIdentifier: failover?.mpvSkipServerIdentifier,
-                urlSession: urlSession,
-                allowsCellular: options.allowCellular,
-                requiresSkipServerIdentifier: failover != nil
-            )
-            .response()
-            return .init(
-                imageURL: response.imageURL,
-                mpvSkipServerIdentifier: response.skipServerIdentifier
-            )
         }
     }
 

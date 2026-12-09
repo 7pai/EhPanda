@@ -345,7 +345,8 @@ extension DownloadCoordinator {
                     destinationFolderURL.appendingPathComponent($0.lastPathComponent)
                 },
                 modificationDate: record.modificationDate,
-                parentFolderName: newName
+                parentFolderName: newName,
+                diskSizeBytes: record.diskSizeBytes
             )
         }
     }

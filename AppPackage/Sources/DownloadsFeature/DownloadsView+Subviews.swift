@@ -40,10 +40,14 @@ struct DownloadInspectorView: View {
                                         returnOriginal: !store.setting.translateTags
                                     )
                                 },
-                                downloadBadge: inspection.download.badge
+                                downloadBadge: inspection.download.badge,
+                                downloadSubtitle: inspection.download.speedSubtitle
                             )
                             .listRowInsets(.init(top: 10, leading: 10, bottom: 10, trailing: 10))
                             .listRowBackground(Color.clear)
+
+                            Text(inspection.download.storageSubtitle)
+                                .font(.subheadline.monospacedDigit())
                         }
 
                         Section {
@@ -259,6 +263,16 @@ private extension DownloadPageStatus {
 }
 
 private extension DownloadedGallery {
+    var storageSubtitle: LocalizedStringResource {
+        .storageUsed(ByteCountFormatter.string(fromByteCount: diskSizeBytes, countStyle: .file))
+    }
+
+    var speedSubtitle: LocalizedStringResource? {
+        downloadBytesPerSecond.map { speed in
+            .downloadSpeed(ByteCountFormatter.string(fromByteCount: speed, countStyle: .file))
+        }
+    }
+
     var inspectorPauseResumeTitle: LocalizedStringResource {
         displayStatus == .inactive
             ? .resume
@@ -404,7 +418,8 @@ struct DownloadListRow: View {
             translateAction: {
                 tagTranslator.lookup(word: $0, returnOriginal: !setting.translateTags)
             },
-            downloadBadge: download.badge
+            downloadBadge: download.badge,
+            downloadSubtitle: download.speedSubtitle ?? download.storageSubtitle
         )
         .allowsHitTesting(false)
         .frame(maxWidth: .infinity, alignment: .leading)

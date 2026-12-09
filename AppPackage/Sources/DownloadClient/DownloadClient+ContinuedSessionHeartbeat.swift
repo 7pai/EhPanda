@@ -43,9 +43,8 @@ private struct HeartbeatSummary {
 extension DownloadCoordinator {
     /// Starts the repeating re-push that keeps a live session's card from reading as stalled.
     ///
-    /// **Why a heartbeat exists beside the page-landing push.** Progress reaches the card only when
-    /// a page lands, and the default worker count is one — so a single slow page freezes the
-    /// numerator for as long as that page takes. The scheduler forcibly expires the tasks reporting
+    /// **Why a heartbeat exists beside the page-landing push.** A card can still stall
+    /// when every active transfer is waiting on the network. The scheduler forcibly expires the tasks reporting
     /// the least progress, at around thirty seconds without an update, which is well inside the time
     /// one large page can take. Re-pushing the CURRENT pair every ten seconds says "still working"
     /// without inventing progress.
@@ -72,6 +71,32 @@ extension DownloadCoordinator {
                     sessionID: sessionID,
                     lastSummary: lastSummary
                 )
+            }
+        }
+        updatePageTransferWatchdog()
+    }
+
+    /// While at least one transfer is running, exactly one timer owns the stall sweep. A live
+    /// continued-session heartbeat already sweeps. Without one, background execution or a
+    /// foreground-only download still needs to release a worker held by a silent host.
+    func updatePageTransferWatchdog() {
+        guard continuedSessionHeartbeatTask == nil,
+              inFlightPageTransfers.values.contains(where: { $0.values.contains(where: \.isTransferring) })
+        else {
+            pageTransferWatchdogTask?.cancel()
+            pageTransferWatchdogTask = nil
+            return
+        }
+        guard pageTransferWatchdogTask == nil else { return }
+        pageTransferWatchdogTask = Task { [weak self, clock] in
+            while !Task.isCancelled {
+                do {
+                    try await clock.sleep(for: .seconds(5))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                await self.sweepStarvedPageTransfers()
             }
         }
     }
@@ -134,15 +159,8 @@ extension DownloadCoordinator {
     /// (G-15-2I). Below that, at `pageTransferStallThreshold`, it is only reported, once, through
     /// the same helper `endPageTransfer` uses (PD-5).
     ///
-    /// Measuring the log from the last byte rather than from the attempt's start widens what that
-    /// ten-second line names: a transfer that delivered bytes and then went quiet is now reported
-    /// too. That is the same starvation the sixty-second rule acts on, and the line's wording — "N
-    /// ms without bytes" — stays true of it.
-    ///
-    /// **The boundary, stated rather than left implicit.** Abandonment is a HEARTBEAT action, so it
-    /// exists exactly while a live session's card is at stake. That is the case the ruling covers
-    /// and the case that was observed; a foreground-only run keeps whatever timeouts the transport
-    /// gives it, and no second timer is introduced here.
+    /// The session heartbeat and the standalone watchdog call this same sweep, so either timer
+    /// acts on the last advancing byte even when the session starts or ends during a transfer.
     func sweepStarvedPageTransfers() {
         let sweepDate = now()
         for (gid, transfers) in inFlightPageTransfers {

@@ -75,6 +75,7 @@ extension DownloadCoordinator {
         from record: DownloadFolderRecord
     ) -> DownloadedGallery {
         let gid = record.manifest.gid
+        let status = displayStatus(for: record)
         return DownloadedGallery(
             manifest: record.manifest,
             folderURL: record.folderURL,
@@ -82,9 +83,11 @@ extension DownloadCoordinator {
             localCoverURL: record.localCoverURL,
             localPageURLs: record.localPageURLs,
             modificationDate: record.modificationDate,
-            displayStatus: displayStatus(for: record),
+            displayStatus: status,
             lastError: validationErrors[gid] ?? downloadErrors[gid],
-            runProgress: publishedRunProgress(gid: gid)
+            runProgress: publishedRunProgress(gid: gid),
+            diskSizeBytes: record.diskSizeBytes,
+            downloadBytesPerSecond: status == .active ? downloadSpeed(for: gid) : nil
         )
     }
 

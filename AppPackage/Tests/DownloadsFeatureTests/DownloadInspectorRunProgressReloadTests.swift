@@ -72,6 +72,27 @@ struct DownloadInspectorRunProgressReloadTests: DownloadFeatureTestCase {
         await store.send(.observeDownloadsDone([download]))
         await store.finish()
     }
+
+    @MainActor
+    @Test
+    func testSpeedOnlyUpdateRefreshesHeaderWithoutReloadingPages() async {
+        let download = sampleDownload(
+            gid: "speed", title: "Speed", status: .downloading, pageCount: 3, completedPageCount: 1
+        )
+        let inspection = sampleInspection(download: download)
+        let changed = download.carrying(runProgress: download.runProgress, speed: 120_000)
+        let store = makeInspectorStore(
+            gid: download.gid, initialInspection: inspection,
+            loadInspection: { _ in
+                Issue.record("A speed-only update should reuse the inspected pages.")
+                return inspection
+            }
+        )
+        await store.send(.observeDownloadsDone([changed])) {
+            $0.inspection = .init(download: changed, coverURL: inspection.coverURL, pages: inspection.pages)
+        }
+        await store.finish()
+    }
 }
 
 // MARK: - Setup Helpers
@@ -79,7 +100,7 @@ struct DownloadInspectorRunProgressReloadTests: DownloadFeatureTestCase {
 private extension DownloadedGallery {
     /// The same record with a run's measurement attached, built through the memberwise init so a
     /// field added later cannot be silently dropped from the copy.
-    func carrying(runProgress: DownloadRunProgress) -> DownloadedGallery {
+    func carrying(runProgress: DownloadRunProgress?, speed: Int64? = nil) -> DownloadedGallery {
         DownloadedGallery(
             manifest: manifest,
             folderURL: folderURL,
@@ -89,7 +110,9 @@ private extension DownloadedGallery {
             modificationDate: lastDownloadedDate,
             displayStatus: displayStatus,
             lastError: lastError,
-            runProgress: runProgress
+            runProgress: runProgress,
+            diskSizeBytes: diskSizeBytes,
+            downloadBytesPerSecond: speed ?? downloadBytesPerSecond
         )
     }
 }

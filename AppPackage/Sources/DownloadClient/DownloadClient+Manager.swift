@@ -63,17 +63,10 @@ public actor DownloadCoordinator {
     /// inside the ~30 s the scheduler treats as stalled.
     public static let continuedSessionHeartbeatInterval: Duration = .seconds(10)
     /// How long a transfer may report zero bytes before it is logged as starved.
-    public static let pageTransferStallThreshold: TimeInterval = 10
-    /// How long a transfer may go without bytes — measured from the LAST byte it delivered, or from
-    /// the attempt's start when it has delivered none — before the heartbeat's sweep abandons the
-    /// attempt and lets the page's own retry path take it (G-15-2I, owner decision 2026-08-19).
-    ///
-    /// **Two constants on purpose.** The log stays sensitive at ten seconds, because a device
-    /// archive wants to see a silence long before anyone would act on it; the ACTION stays
-    /// conservative at sixty, because cancelling a transfer that is merely slow to start costs a
-    /// re-resolution and a fresh connection. One constant serving both would have to pick which of
-    /// the two it was bad at.
-    public static let pageTransferAbandonThreshold: TimeInterval = 60
+    public static let pageTransferStallThreshold: TimeInterval = 8
+    /// A silent attempt is abandoned independently of scene or continued-session availability.
+    /// Idle time starts at the last advancing byte report, or at the attempt's start.
+    public static let pageTransferAbandonThreshold: TimeInterval = 15
     /// How long an unchanged heartbeat numerator may go unlogged, so the jsonl stays small without
     /// losing the "still alive, still stuck" evidence.
     public static let heartbeatSummaryMinimumInterval: TimeInterval = 30
@@ -251,6 +244,7 @@ public actor DownloadCoordinator {
 
     public enum ResolvedSource: Sendable {
         case normal([Int: URL])
+        case paged(@Sendable (_ page: Int) async throws -> URL?)
         case mpv(key: String, imageKeys: [Int: String])
     }
 
@@ -413,6 +407,7 @@ public actor DownloadCoordinator {
 
     public let storage: DownloadStore
     public let urlSession: URLSession
+    let metadataLimiter = DownloadMetadataLimiter()
     public let pageDownloader: DownloadPageDownloader
     public let backgroundTaskStore: DownloadBackgroundTaskStore
     /// Starts and drives the continued-processing session that keeps a backgrounded queue running.
@@ -438,7 +433,7 @@ public actor DownloadCoordinator {
     /// elapsed-time branch is provably dead, leaving the page-count branch as the only
     /// trigger, which is what makes a coalescing assertion independent of machine load.
     public let now: @Sendable () -> Date
-    /// Drives every repeating wait this coordinator owns — today the continued-session heartbeat.
+    /// Drives the continued-session heartbeat and the page-transfer watchdog.
     /// Injectable so a suite can advance it deterministically instead of sleeping.
     public let clock: any Clock<Duration>
     /// Reads the device conditions logged at a session's start and at its expiry. Injectable so a
@@ -603,12 +598,15 @@ public actor DownloadCoordinator {
     /// A RUN fact rather than a session one, exactly like the run measurement it sits beside: a
     /// session boundary makes no in-flight transfer less in flight.
     var inFlightPageTransfers = [String: [Int: InFlightPageTransfer]]()
+    var downloadSpeeds = [String: DownloadSpeedTracker]()
+    var speedUpdateTask: Task<Void, Never>?
     /// When the last accepted push was issued. Read only by the intra-page site, which pushes only
     /// once `intraPageProgressPushMinimumInterval` has passed. Session-scoped: nil at start and end.
     var lastProgressPushDate: Date?
     /// The repeating task re-pushing a live session's pair. Session-scoped: started when the client
     /// id lands, cancelled in `markContinuedSessionEnded`.
     var continuedSessionHeartbeatTask: Task<Void, Never>?
+    var pageTransferWatchdogTask: Task<Void, Never>?
     /// The monotonic floor under the numerator this session pushes to the card.
     ///
     /// Five writers, verified exhaustive at this HEAD by grepping every assignment to this property

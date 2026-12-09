@@ -147,16 +147,19 @@ extension DownloadCoordinator {
         // An abandoned attempt surfaces as the retryable `AppError.networkingFailed`, never as
         // `CancellationError`, so `downloadPage`'s attempts loop retries the page with a fresh
         // failover re-resolution rather than propagating a stop the user never asked for.
-        beginPageTransfer(gid: context.gid, pageIndex: context.pageIndex)
-        defer { endPageTransfer(gid: context.gid, pageIndex: context.pageIndex) }
-        let attempt = Task {
-            try await pageDownloader.download(request, context) { [weak self] written, expected in
+        let attemptID = beginPageTransfer(gid: context.gid, pageIndex: context.pageIndex)
+        defer { endPageTransfer(gid: context.gid, pageIndex: context.pageIndex, attemptID: attemptID) }
+        var scopedContext = context
+        scopedContext.startedInBackground = isSceneInBackground
+        let attempt = Task { [scopedContext] in
+            try await pageDownloader.download(request, scopedContext) { [weak self] written, expected in
                 Task {
                     await self?.recordPageTransferBytes(
                         gid: context.gid,
                         pageIndex: context.pageIndex,
                         bytesWritten: written,
-                        bytesExpected: expected
+                        bytesExpected: expected,
+                        attemptID: attemptID
                     )
                 }
             }
@@ -167,11 +170,23 @@ extension DownloadCoordinator {
             attempt
         )
         do {
-            return try await withTaskCancellationHandler {
+            let transfer = try await withTaskCancellationHandler {
                 try await attempt.value
             } onCancel: {
                 attempt.cancel()
             }
+            // The delegate's final callback can be throttled or still queued behind this return.
+            if let bytes = transfer.receivedByteCount,
+               bytes > (inFlightPageTransfers[context.gid]?[context.pageIndex]?.bytesWritten ?? 0) {
+                await recordPageTransferBytes(
+                    gid: context.gid,
+                    pageIndex: context.pageIndex,
+                    bytesWritten: bytes,
+                    bytesExpected: transfer.response.expectedContentLength,
+                    attemptID: attemptID
+                )
+            }
+            return transfer
         } catch let error as AppError {
             throw error
         } catch is CancellationError {

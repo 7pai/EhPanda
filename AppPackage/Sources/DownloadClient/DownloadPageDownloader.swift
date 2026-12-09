@@ -1,16 +1,23 @@
 import AppModels
 import Foundation
+import OSLogExt
 import Synchronization
+
+private let logger = Logger(category: "DownloadPageDownloader")
 
 public struct DownloadPageTaskContext: Equatable, Sendable {
     public let gid: String
     public let pageIndex: Int
+    /// Scene at the moment this transfer attempt was opened by the coordinator.
+    public var startedInBackground: Bool
     public init(
         gid: String,
-        pageIndex: Int
+        pageIndex: Int,
+        startedInBackground: Bool = false
     ) {
         self.gid = gid
         self.pageIndex = pageIndex
+        self.startedInBackground = startedInBackground
     }
 }
 
@@ -18,14 +25,18 @@ public struct DownloadPageTransfer: Sendable {
     public let fileURL: URL
     public let response: URLResponse
     public let taskIdentifier: Int?
+    /// The final cumulative count, including the tail suppressed by the delegate throttle.
+    public let receivedByteCount: Int64?
     public init(
         fileURL: URL,
         response: URLResponse,
-        taskIdentifier: Int? = nil
+        taskIdentifier: Int? = nil,
+        receivedByteCount: Int64? = nil
     ) {
         self.fileURL = fileURL
         self.response = response
         self.taskIdentifier = taskIdentifier
+        self.receivedByteCount = receivedByteCount
     }
 }
 
@@ -54,9 +65,7 @@ public struct DownloadPageDownloader: Sendable {
         self.download = download
     }
 
-    /// The handler is deliberately ignored: `URLSession.download(for:)` reports no intermediate
-    /// bytes at all, so a foreground transfer credits whole pages only. The live client uses
-    /// `.background`, and the session heartbeat covers this path regardless.
+    /// Keeps a caller-supplied URLSession available to the injected coordinator path.
     public static func foreground(urlSession: URLSession) -> Self {
         .init { request, _, _ in
             let (fileURL, response) = try await urlSession.download(for: request)
@@ -68,6 +77,38 @@ public struct DownloadPageDownloader: Sendable {
         }
     }
 
+    public static func foregroundStreaming(
+        holdingDirectory: URL = FileManager.default.temporaryDirectory.appending(path: "EhPandaPageTransfers")
+    ) -> Self {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = .shared
+        configuration.httpMaximumConnectionsPerHost = 10
+        configuration.waitsForConnectivity = true
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 120
+        return streaming(
+            configuration: configuration,
+            taskStore: nil,
+            holdingDirectory: holdingDirectory,
+            orphanedCompletionHandler: { _, url, _ in
+                // A foreground completion without a waiter raced with cancellation.
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    logger.error("Foreground staging cleanup failed: \(error, privacy: .private)")
+                }
+            }
+        )
+    }
+
+    public static func adaptive(foreground: Self, background: Self) -> Self {
+        .init { request, context, onBytesWritten in
+            let downloader = context.startedInBackground ? background : foreground
+            return try await downloader.download(request, context, onBytesWritten)
+        }
+    }
+
     public static func background(
         identifier: String,
         taskStore: DownloadBackgroundTaskStore,
@@ -76,8 +117,30 @@ public struct DownloadPageDownloader: Sendable {
         orphanedCompletionHandler: @escaping @Sendable (Int, URL, URLResponse) async -> Void = { _, _, _ in },
         orphanedFailureHandler: @escaping @Sendable (Int, AppError?) async -> Void = { _, _ in }
     ) -> Self {
-        let session = BackgroundPageDownloadSession(
-            identifier: identifier,
+        let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
+        configuration.sessionSendsLaunchEvents = true
+        configuration.isDiscretionary = false
+        configuration.waitsForConnectivity = true
+        return streaming(
+            configuration: configuration,
+            taskStore: taskStore,
+            holdingDirectory: holdingDirectory,
+            fileManager: fileManager,
+            orphanedCompletionHandler: orphanedCompletionHandler,
+            orphanedFailureHandler: orphanedFailureHandler
+        )
+    }
+
+    private static func streaming(
+        configuration: URLSessionConfiguration,
+        taskStore: DownloadBackgroundTaskStore?,
+        holdingDirectory: URL,
+        fileManager: sending FileManager = FileManager(),
+        orphanedCompletionHandler: @escaping @Sendable (Int, URL, URLResponse) async -> Void = { _, _, _ in },
+        orphanedFailureHandler: @escaping @Sendable (Int, AppError?) async -> Void = { _, _ in }
+    ) -> Self {
+        let session = PageDownloadSession(
+            configuration: configuration,
             taskStore: taskStore,
             holdingDirectory: holdingDirectory,
             fileManager: fileManager,
@@ -153,7 +216,7 @@ private struct BoundedStash<Value> {
     }
 }
 
-private actor BackgroundDownloadTaskHub {
+private actor PageDownloadTaskHub {
     private enum Failure: Error, Sendable {
         case cancelled
         case app(AppError)
@@ -172,10 +235,10 @@ private actor BackgroundDownloadTaskHub {
 
     private var continuations = [Int: CheckedContinuation<DownloadPageTransfer, Error>]()
     private var completions = BoundedStash<DownloadPageTransfer>(
-        capacity: BackgroundDownloadTaskHub.stashCapacity
+        capacity: PageDownloadTaskHub.stashCapacity
     )
     private var failures = BoundedStash<Failure>(
-        capacity: BackgroundDownloadTaskHub.stashCapacity
+        capacity: PageDownloadTaskHub.stashCapacity
     )
 
     func wait(
@@ -279,34 +342,30 @@ private actor BackgroundDownloadTaskHub {
     }
 }
 
-private actor BackgroundPageDownloadSession {
-    private let taskStore: DownloadBackgroundTaskStore
-    private let hub = BackgroundDownloadTaskHub()
-    private let delegate: BackgroundPageDownloadDelegate
+private actor PageDownloadSession {
+    private let taskStore: DownloadBackgroundTaskStore?
+    private let hub = PageDownloadTaskHub()
+    private let delegate: PageDownloadDelegate
     private let session: URLSession
 
     init(
-        identifier: String,
-        taskStore: DownloadBackgroundTaskStore,
+        configuration: URLSessionConfiguration,
+        taskStore: DownloadBackgroundTaskStore?,
         holdingDirectory: URL,
         fileManager: sending FileManager,
         orphanedCompletionHandler: @escaping @Sendable (Int, URL, URLResponse) async -> Void,
         orphanedFailureHandler: @escaping @Sendable (Int, AppError?) async -> Void
     ) {
         self.taskStore = taskStore
-        let delegate = BackgroundPageDownloadDelegate(
+        let delegate = PageDownloadDelegate(
             hub: hub,
-            taskStore: taskStore,
+            persistsTaskRecords: taskStore != nil,
             holdingDirectory: holdingDirectory,
             fileManager: fileManager,
             orphanedCompletionHandler: orphanedCompletionHandler,
             orphanedFailureHandler: orphanedFailureHandler
         )
         self.delegate = delegate
-        let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
-        configuration.sessionSendsLaunchEvents = true
-        configuration.isDiscretionary = false
-        configuration.waitsForConnectivity = true
         self.session = URLSession(
             configuration: configuration,
             delegate: delegate,
@@ -320,7 +379,7 @@ private actor BackgroundPageDownloadSession {
         onBytesWritten: @escaping DownloadPageTransferProgressHandler
     ) async throws -> DownloadPageTransfer {
         let task = session.downloadTask(with: request)
-        await taskStore.record(
+        await taskStore?.record(
             taskIdentifier: task.taskIdentifier,
             gid: context.gid,
             pageIndex: context.pageIndex
@@ -337,13 +396,13 @@ private actor BackgroundPageDownloadSession {
                 cancelTask: { task.cancel() }
             )
         } catch {
-            await taskStore.remove(taskIdentifier: task.taskIdentifier)
+            await taskStore?.remove(taskIdentifier: task.taskIdentifier)
             throw error
         }
     }
 }
 
-private final class BackgroundPageDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+private final class PageDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     /// One in-flight transfer's byte handler, plus when it last forwarded.
     ///
     /// A named value rather than a pair, on the module's own rule; and the date lives beside the
@@ -360,8 +419,8 @@ private final class BackgroundPageDownloadDelegate: NSObject, URLSessionDownload
     /// is what keeps the fan-out bounded at the source.
     private static let progressForwardingMinimumInterval: TimeInterval = 0.25
 
-    private let hub: BackgroundDownloadTaskHub
-    private let taskStore: DownloadBackgroundTaskStore
+    private let hub: PageDownloadTaskHub
+    private let persistsTaskRecords: Bool
     private let holdingDirectory: URL
     private let fileManager: DownloadFileManager
     private let orphanedCompletionHandler: @Sendable (Int, URL, URLResponse) async -> Void
@@ -369,15 +428,15 @@ private final class BackgroundPageDownloadDelegate: NSObject, URLSessionDownload
     private let progressForwarders = Mutex([Int: ProgressForwarder]())
 
     init(
-        hub: BackgroundDownloadTaskHub,
-        taskStore: DownloadBackgroundTaskStore,
+        hub: PageDownloadTaskHub,
+        persistsTaskRecords: Bool,
         holdingDirectory: URL,
         fileManager: sending FileManager,
         orphanedCompletionHandler: @escaping @Sendable (Int, URL, URLResponse) async -> Void,
         orphanedFailureHandler: @escaping @Sendable (Int, AppError?) async -> Void
     ) {
         self.hub = hub
-        self.taskStore = taskStore
+        self.persistsTaskRecords = persistsTaskRecords
         self.holdingDirectory = holdingDirectory
         self.fileManager = DownloadFileManager(fileManager)
         self.orphanedCompletionHandler = orphanedCompletionHandler
@@ -447,7 +506,8 @@ private final class BackgroundPageDownloadDelegate: NSObject, URLSessionDownload
             let transfer = DownloadPageTransfer(
                 fileURL: stagedURL,
                 response: response,
-                taskIdentifier: taskIdentifier
+                taskIdentifier: persistsTaskRecords ? taskIdentifier : nil,
+                receivedByteCount: downloadTask.countOfBytesReceived
             )
             Task {
                 let consumed = await hub.succeed(
@@ -455,11 +515,7 @@ private final class BackgroundPageDownloadDelegate: NSObject, URLSessionDownload
                     transfer: transfer
                 )
                 if !consumed {
-                    await orphanedCompletionHandler(
-                        taskIdentifier,
-                        stagedURL,
-                        response
-                    )
+                    await orphanedCompletionHandler(taskIdentifier, stagedURL, response)
                 }
             }
         } catch {
@@ -501,7 +557,7 @@ private final class BackgroundPageDownloadDelegate: NSObject, URLSessionDownload
             if !consumed {
                 await orphanedFailureHandler(
                     taskIdentifier,
-                    BackgroundDownloadTaskHub.orphanedFailureError(from: error)
+                    PageDownloadTaskHub.orphanedFailureError(from: error)
                 )
             }
         }

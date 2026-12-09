@@ -1,5 +1,6 @@
 import AppModels
 import BackgroundProcessingClient
+import Clocks
 import DownloadClient
 import Foundation
 import Synchronization
@@ -213,9 +214,11 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
     /// path instead of holding the worker.
     ///
     /// The sweep one second short of the threshold is the boundary's other side: without it the
-    /// case would pass against any threshold at or below sixty seconds.
+    /// case would pass against a shorter threshold.
     @Test
     func aTransferWithoutBytesIsAbandonedAtTheThresholdAsARetryableNetworkingFailure() async throws {
+        #expect(DownloadCoordinator.pageTransferStallThreshold == 8)
+        #expect(DownloadCoordinator.pageTransferAbandonThreshold == 15)
         let gallery = Self.makeGallery(gid: "240060")
         let fixture = try await makeFrozenFixture(
             gallery: gallery,
@@ -242,9 +245,7 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
     /// attempt's start once a byte has arrived, so a transfer that is slow but MOVING is never
     /// abandoned however long it has been running.
     ///
-    /// The sweep at seventy seconds is the case's whole point — seventy seconds since the attempt
-    /// started, twenty since its last byte — and a rule measuring from the start would abandon it
-    /// there.
+    /// The first sweep is at sixteen seconds from the start but only six from the last byte.
     @Test
     func aSlowButMovingTransferIsNeverAbandonedUntilItsOwnBytesStop() async throws {
         let gallery = Self.makeGallery(gid: "240070")
@@ -257,18 +258,18 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
         let manager = fixture.context.manager
         let attempt = try await startTransfer(gid: gallery.gid, pageIndex: 2, on: manager)
 
-        fixture.advance(by: 50)
+        fixture.advance(by: 10)
         await manager.testingRecordPageTransferBytes(
             gid: gallery.gid,
             pageIndex: 2,
             bytesWritten: 100,
             bytesExpected: 1000
         )
-        fixture.advance(by: 20)
+        fixture.advance(by: 6)
         await manager.testingSweepStarvedPageTransfers()
         #expect(await manager.testingIsPageTransferring(gid: gallery.gid, pageIndex: 2))
 
-        fixture.advance(by: 30)
+        fixture.advance(by: 4)
         await manager.testingRecordPageTransferBytes(
             gid: gallery.gid,
             pageIndex: 2,
@@ -279,12 +280,73 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
         await manager.testingSweepStarvedPageTransfers()
         #expect(await manager.testingIsPageTransferring(gid: gallery.gid, pageIndex: 2))
 
-        // Sixty-one seconds since the last byte, and only now.
-        fixture.advance(by: 51)
+        // Fifteen seconds since the last byte.
+        fixture.advance(by: 5)
         await manager.testingSweepStarvedPageTransfers()
 
         let error = try #require(await transferError(of: attempt) as? AppError)
         #expect(error == .networkingFailed)
+    }
+
+    @Test
+    func watchdogAbandonsASilentTransferWithoutAContinuedSession() async throws {
+        let gallery = Self.makeGallery(gid: "240110")
+        let clock = TestClock()
+        let fixture = try await makeFrozenFixture(
+            gallery: gallery, client: .noop, pageDownloader: Self.hangingPageDownloader, clock: clock
+        )
+        defer { removeTemporaryItem(at: fixture.context.rootURL) }
+        let manager = fixture.context.manager
+        let attempt = try await startTransfer(gid: gallery.gid, pageIndex: 1, on: manager)
+        defer { attempt.cancel() }
+
+        fixture.advance(by: 15)
+        try await waitUntil {
+            if await !manager.testingIsPageTransferring(gid: gallery.gid, pageIndex: 1) { return true }
+            await clock.advance(by: .seconds(5))
+            return await !manager.testingIsPageTransferring(gid: gallery.gid, pageIndex: 1)
+        }
+        #expect(try #require(await transferError(of: attempt) as? AppError) == .networkingFailed)
+    }
+
+    @Test
+    func finalTransferCountCreditsTheTailAfterTheLastDelegateReport() async throws {
+        let gallery = Self.makeGallery(gid: "240130")
+        let url = try #require(URL(string: "https://example.invalid/image"))
+        let response = URLResponse(url: url, mimeType: nil, expectedContentLength: 200, textEncodingName: nil)
+        let downloader = DownloadPageDownloader { _, _, report in
+            report(100, 200)
+            return .init(fileURL: url, response: response, receivedByteCount: 200)
+        }
+        let fixture = try await makeFrozenFixture(gallery: gallery, client: .noop, pageDownloader: downloader)
+        defer { removeTemporaryItem(at: fixture.context.rootURL) }
+        let manager = fixture.context.manager
+        _ = try await manager.rawPageDownloadResponse(
+            for: URLRequest(url: url), context: .init(gid: gallery.gid, pageIndex: 1)
+        )
+        let credited = await manager.testingInFlightSubunitCount(gid: gallery.gid)
+        #expect(credited == ContinuedProcessingSession.subunitsPerUnit)
+    }
+
+    @Test
+    func adaptiveDownloaderUsesTheSceneAtTheStartOfEachAttempt() async throws {
+        let gallery = Self.makeGallery(gid: "240120")
+        let url = try #require(URL(string: "https://example.invalid/image"))
+        let response = URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+        let transport = DownloadPageDownloader.adaptive(
+            foreground: .init { _, _, _ in .init(fileURL: url, response: response) },
+            background: .init { _, _, _ in .init(fileURL: url, response: response, taskIdentifier: 9) }
+        )
+        let fixture = try await makeFrozenFixture(gallery: gallery, client: .noop, pageDownloader: transport)
+        defer { removeTemporaryItem(at: fixture.context.rootURL) }
+        let manager = fixture.context.manager
+        let context = DownloadPageTaskContext(gid: gallery.gid, pageIndex: 1)
+
+        for background in [false, true, false] {
+            await manager.setIsSceneInBackground(background)
+            let transfer = try await manager.rawPageDownloadResponse(for: URLRequest(url: url), context: context)
+            #expect(transfer.taskIdentifier == (background ? 9 : nil))
+        }
     }
 
     /// Every attempt measures its own idle time from its own start, because `beginPageTransfer`
@@ -320,7 +382,7 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
         await manager.testingSweepStarvedPageTransfers()
         #expect(await manager.testingIsPageTransferring(gid: gallery.gid, pageIndex: 1))
 
-        fixture.advance(by: 51)
+        fixture.advance(by: 5)
         await manager.testingSweepStarvedPageTransfers()
         #expect(try #require(await transferError(of: second) as? AppError) == .networkingFailed)
         #expect(await manager.testingInFlightSubunitCount(gid: gallery.gid) == 250)
@@ -348,7 +410,7 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
         #expect(!(error is AppError))
     }
 
-    /// Below the abandon threshold the sweep still only REPORTS: the ten-second rule stays a log
+    /// Below the abandon threshold the sweep still only REPORTS: the eight-second rule stays a log
     /// rule, and the transfer it names is left running.
     @Test
     func theSweepBelowTheAbandonThresholdLeavesTheTransferRunning() async throws {
@@ -362,7 +424,7 @@ struct DownloadPageTransferProgressTests: DownloadFeatureTestCase {
         let manager = fixture.context.manager
         let attempt = try await startTransfer(gid: gallery.gid, pageIndex: 5, on: manager)
 
-        fixture.advance(by: 15)
+        fixture.advance(by: 8)
         await manager.testingSweepStarvedPageTransfers()
 
         #expect(await manager.testingIsPageTransferring(gid: gallery.gid, pageIndex: 5))
@@ -474,7 +536,8 @@ private extension DownloadPageTransferProgressTests {
     func makeFrozenFixture(
         gallery: SessionGallery,
         client: BackgroundProcessingClient,
-        pageDownloader: DownloadPageDownloader? = nil
+        pageDownloader: DownloadPageDownloader? = nil,
+        clock: any Clock<Duration> = ContinuousClock()
     ) async throws -> FrozenFixture {
         let currentDate = FrozenDate(Date(timeIntervalSince1970: 1_700_000_000))
         let rootURL = FileManager.default.temporaryDirectory
@@ -486,6 +549,7 @@ private extension DownloadPageTransferProgressTests {
             pageDownloader: pageDownloader,
             backgroundProcessingClient: client,
             now: { currentDate.current },
+            clock: clock,
             environmentProbe: .constant(
                 DownloadEnvironmentSnapshot(
                     network: .wifi,

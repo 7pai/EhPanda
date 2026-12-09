@@ -20,6 +20,7 @@ public struct DownloadFolderRecord: Equatable, Sendable {
     public let localPageURLs: [Int: URL]
     public let modificationDate: Date?
     public let parentFolderName: String
+    public let diskSizeBytes: Int64
     public init(
         relativePath: String,
         folderURL: URL,
@@ -27,7 +28,8 @@ public struct DownloadFolderRecord: Equatable, Sendable {
         localCoverURL: URL? = nil,
         localPageURLs: [Int: URL],
         modificationDate: Date? = nil,
-        parentFolderName: String
+        parentFolderName: String,
+        diskSizeBytes: Int64 = 0
     ) {
         self.relativePath = relativePath
         self.folderURL = folderURL
@@ -36,6 +38,7 @@ public struct DownloadFolderRecord: Equatable, Sendable {
         self.localPageURLs = localPageURLs
         self.modificationDate = modificationDate
         self.parentFolderName = parentFolderName
+        self.diskSizeBytes = diskSizeBytes
     }
 }
 
@@ -212,14 +215,22 @@ public struct DownloadStore: Sendable {
         manifest: DownloadManifest,
         discardingRejected: Bool = false
     ) -> PageFileScan {
-        let pageNumbers = Set(manifest.pages.keys)
-        guard !pageNumbers.isEmpty else {
+        guard !manifest.pages.isEmpty else {
             return .init(pages: [:], scanSucceeded: true, unprobedPages: [])
         }
 
         guard let fileURLs = existingAssetFileURLs(folderURL: folderURL) else {
             return .init(pages: [:], scanSucceeded: false, unprobedPages: [])
         }
+        return pageFileScan(in: fileURLs, manifest: manifest, discardingRejected: discardingRejected)
+    }
+
+    private func pageFileScan(
+        in fileURLs: [URL],
+        manifest: DownloadManifest,
+        discardingRejected: Bool
+    ) -> PageFileScan {
+        let pageNumbers = Set(manifest.pages.keys)
         let prefix = identityPrefix(gid: manifest.gid, token: manifest.token)
 
         var pages = [Int: String]()
@@ -692,14 +703,29 @@ public struct DownloadStore: Sendable {
         // so. Since CR-03 that is the DEFAULT rather than this site's opt-out, so no argument is
         // written here at all; the only sites still discarding are the two COVER resolutions, and a
         // cover carries no recorded hash to diverge from.
+        let files = existingAssetFileURLs(folderURL: folderURL) ?? []
+        let pages = pageFileScan(in: files, manifest: manifest, discardingRejected: false).pages
+        let cover = existingAssetFileURL(
+            in: files, prefix: coverFilePrefix(gid: manifest.gid, token: manifest.token), discardingRejected: false
+        )
         return DownloadFolderRecord(
             relativePath: "\(parentFolderName)/\(folderURL.lastPathComponent)",
             folderURL: folderURL,
             manifest: manifest,
-            localCoverURL: localCoverURL(folderURL: folderURL, manifest: manifest),
-            localPageURLs: imageURLs(folderURL: folderURL, manifest: manifest),
+            localCoverURL: cover,
+            localPageURLs: pages.mapValues({ folderURL.appendingPathComponent($0) }),
             modificationDate: modificationDate,
-            parentFolderName: parentFolderName
+            parentFolderName: parentFolderName,
+            diskSizeBytes: files.reduce(into: Int64.zero) { total, url in
+                do {
+                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                    if values.isRegularFile == true, let size = values.fileSize {
+                        total += Int64(size)
+                    }
+                } catch {
+                    // An entry can vanish after enumeration. Its size is unknown for this snapshot.
+                }
+            }
         )
     }
 

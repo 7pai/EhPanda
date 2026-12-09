@@ -6,6 +6,44 @@ import Testing
 
 struct DownloadRetryMinimalSourceTests: DownloadFeatureTestCase {
     @Test
+    func normalSourceRequestsTheNextDirectoryOnlyWhenItsPageIsResolved() async throws {
+        let sessionID = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appending(path: sessionID)
+        defer { removeTemporaryItem(at: root) }
+        let (_, manager) = makeStubbedDownloadCoordinator(rootURL: root, sessionID: sessionID)
+        let recorder = RequestRecorder()
+        SharedSessionStubURLProtocol.setHandler(for: sessionID) { request in
+            let url = try #require(request.url)
+            let html: String
+            if let number = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "p" })?.value.flatMap(Int.init) {
+                recorder.recordPreview(number)
+                let page = 1 + 40 * number
+                html = """
+                    <div id="gdt"><a href="https://example.invalid/s/\(page)">
+                    <div title="Page \(page): sample" style="display:block"></div></a></div>
+                    """
+            } else {
+                html = #"<div id="i3"><img src="https://example.invalid/page.jpg"></div>"#
+            }
+            let response = try #require(HTTPURLResponse(
+                url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"]
+            ))
+            return (response, Data(html.utf8))
+        }
+        defer { SharedSessionStubURLProtocol.removeHandler(for: sessionID) }
+        let payload = makeStartPayload(for: .init(gid: "1", title: "Sample", pageCount: 81), mode: .initial)
+        let source = try await manager.resolveSource(
+            payload: payload, options: .init(), requiredPageIndices: [1, 41, 81]
+        )
+        #expect(recorder.snapshot().previewPageNumbers == [0])
+        _ = try await manager.resolvedImageSource(index: 1, payload: payload, options: .init(), source: source)
+        #expect(recorder.snapshot().previewPageNumbers == [0])
+        _ = try await manager.resolvedImageSource(index: 81, payload: payload, options: .init(), source: source)
+        #expect(recorder.snapshot().previewPageNumbers == [0, 2])
+    }
+
+    @Test
     func testRetryPagesUsesMinimalSourceResolutionAndSkipsWhenNoPendingPages() async throws {
         let sessionID = UUID().uuidString
         let gid = String(Int(Date().timeIntervalSince1970 * 1000) + 200)
